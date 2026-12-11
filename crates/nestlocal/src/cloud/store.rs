@@ -348,17 +348,36 @@ impl Store {
     /// Resend with a version newer than both the stored and the client's
     /// copy, even if the wall clock has not been set yet.
     pub fn resend_after(&self, key: &str, revision: i64, timestamp: i64) -> Option<Object> {
-        let (object, subs) = {
+        self.edit_and_resend_after(key, revision, timestamp, |_| {})
+    }
+
+    /// Edit and advance the version under one lock, so observers see only the
+    /// final copy. Value watchers are called only when the edit changes it.
+    pub fn edit_and_resend_after(
+        &self,
+        key: &str,
+        revision: i64,
+        timestamp: i64,
+        edit: impl FnOnce(&mut Fields),
+    ) -> Option<Object> {
+        let (object, subs, watch) = {
             let mut inner = self.inner.lock().unwrap();
             let o = inner.objects.get_mut(key)?;
+            let before = o.value.clone();
+            edit(&mut o.value);
+            let changed = before != o.value;
             o.revision = o.revision.max(revision).saturating_add(1);
             o.timestamp = now_ms().max(o.timestamp.max(timestamp).saturating_add(1));
             let object = o.clone();
-            (object, inner.subs.values().cloned().collect::<Vec<_>>())
+            let watch = if changed { inner.watch.clone() } else { vec![] };
+            (object, inner.subs.values().cloned().collect::<Vec<_>>(), watch)
         };
         self.dirty.notify_one();
         for sub in subs {
             let _ = sub.try_send(vec![object.clone()]);
+        }
+        for w in watch {
+            w(&object);
         }
         Some(object)
     }
@@ -506,6 +525,38 @@ pub mod tests {
         let resent = rx.try_recv().unwrap().remove(0);
         assert_eq!((resent.value, resent.revision), (before.value, before.revision + 1));
         assert!(!s.resend("device.missing"), "nothing to send");
+    }
+
+    #[test]
+    fn edited_replay_notifies_once_with_the_final_version() {
+        for changed in [false, true] {
+            let s = temp_store();
+            let ts = now_ms() + 86_400_000;
+            s.merge("rcs_settings.S", &fields! {"a" => 1}, 7, ts, true);
+            let (mut rx, _sub) = s.subscribe();
+            let watched = Arc::new(Mutex::new(Vec::new()));
+            let seen = watched.clone();
+            let store = Arc::downgrade(&s);
+            s.watch(move |o| {
+                // Callbacks run after releasing the store lock.
+                assert_eq!(store.upgrade().unwrap().get(&o.key).unwrap().timestamp, o.timestamp);
+                seen.lock().unwrap().push((o.revision, o.timestamp, o.value.clone()));
+            });
+            let value = if changed { 2 } else { 1 };
+            let replayed = s
+                .edit_and_resend_after("rcs_settings.S", 9, ts + 100, |fields| {
+                    fields.insert("a".into(), json!(value));
+                })
+                .unwrap();
+            assert_eq!((replayed.revision, replayed.timestamp), (10, ts + 101));
+            let update = rx.try_recv().unwrap();
+            assert_eq!(update.len(), 1);
+            assert_eq!((update[0].revision, update[0].timestamp), (10, ts + 101));
+            assert_eq!(update[0].value, fields! {"a" => value});
+            assert!(rx.try_recv().is_err());
+            let expected = if changed { vec![(10, ts + 101, fields! {"a" => value})] } else { vec![] };
+            assert_eq!(*watched.lock().unwrap(), expected);
+        }
     }
 
     #[test]

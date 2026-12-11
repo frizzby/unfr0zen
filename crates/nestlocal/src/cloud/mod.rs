@@ -17,6 +17,7 @@ pub(crate) mod json;
 pub(crate) mod liveness;
 pub(crate) mod store;
 pub(crate) mod structure;
+pub(crate) mod tier;
 pub(crate) mod weather;
 
 use std::collections::BTreeSet;
@@ -48,12 +49,16 @@ pub struct Cloud {
     pub outdoor: Arc<Outdoor>,
     pub live: Option<Arc<Liveness>>,
     pub origin: String, // https://127.0.0.1
+    pub tier: String,
     pub verbose: bool,
     pub paired_keys: Option<crate::sensor::paired::Keys>,
     pub hold: Duration, // how long a subscribe with nothing to send is held
     /// The device bucket to replay once at startup, so nlclient applies the
     /// restored display requests even when its cached buckets match.
     pub display_replay: Mutex<Option<String>>,
+    /// The sensor settings bucket to replay once, including associations a
+    /// startup PUT can acknowledge without receiving their values.
+    pub paired_replay: Mutex<Option<String>>,
 }
 
 /// An object as the device expects it: revision and timestamp ahead of
@@ -326,7 +331,7 @@ impl Cloud {
             "upload_url": format!("{o}/upload"),
             "software_update_url": "",
             "server_version": "nestlocal",
-            "tier_name": TIER_NAME,
+            "tier_name": self.tier,
         }))
     }
 
@@ -374,6 +379,36 @@ impl Cloud {
         r
     }
 
+    fn replay_paired(&self, key: &str, revision: i64, timestamp: i64) -> Option<Object> {
+        let mut replay = self.paired_replay.lock().unwrap();
+        if replay.as_deref() != Some(key) {
+            return None;
+        }
+        let enabled: Vec<Value> = self
+            .paired_keys
+            .as_ref()
+            .map(|keys| keys.read().unwrap().keys().map(|id| Value::from(format!("kryptonite.{id}"))).collect())
+            .unwrap_or_default();
+        if enabled.is_empty() {
+            replay.take();
+            return None;
+        }
+        // A newer whole device copy may have lost its associations. Keep its
+        // other fields and associations, but include every enabled pairing.
+        let object = self.store.edit_and_resend_after(key, revision, timestamp, |fields| {
+            let mut associated =
+                fields.get("associated_rcs_sensors").and_then(Value::as_array).cloned().unwrap_or_default();
+            for id in enabled {
+                if !associated.contains(&id) {
+                    associated.push(id);
+                }
+            }
+            fields.insert("associated_rcs_sensors".into(), associated.into());
+        })?;
+        replay.take();
+        Some(object)
+    }
+
     fn subscribe(&self, body: &[u8]) -> Response<Body> {
         let Some(body) = decode_object(body) else {
             return Self::bad_json();
@@ -395,23 +430,29 @@ impl Cloud {
                     self.store.merge(key, v, rev, ts, true);
                 }
             }
-            // A newer device copy must be received before we replay it; do
-            // not overwrite the unit's own settings just to apply the display.
+            // A newer device copy must be received before we replay it; keep
+            // the unit's settings rather than replacing them with our cache.
             if self.store.get(key).is_some_and(|srv| srv.timestamp >= ts || whole) {
-                let mut replay = self.display_replay.lock().unwrap();
-                if replay.as_deref() == Some(key) {
-                    // With always-on selected, rearm the display timer using
-                    // the restored timeout rather than its boot default.
-                    if self.store.get(key).is_some_and(|srv| crate::nlclient::screen::always_on(&srv.value)) {
-                        if let Err(e) = crate::nlclient::settings_ui::request_wake() {
-                            logf!("display wake: {e}");
+                {
+                    let mut replay = self.display_replay.lock().unwrap();
+                    if replay.as_deref() == Some(key) {
+                        // With always-on selected, rearm the display timer using
+                        // the restored timeout rather than its boot default.
+                        if self.store.get(key).is_some_and(|srv| crate::nlclient::screen::always_on(&srv.value)) {
+                            if let Err(e) = crate::nlclient::settings_ui::request_wake() {
+                                logf!("display wake: {e}");
+                            }
+                        }
+                        if let Some(srv) = self.store.resend_after(key, rev, ts) {
+                            replay.take();
+                            out.push((srv, true));
+                            continue;
                         }
                     }
-                    if let Some(srv) = self.store.resend_after(key, rev, ts) {
-                        replay.take();
-                        out.push((srv, true));
-                        continue;
-                    }
+                }
+                if let Some(srv) = self.replay_paired(key, rev, ts) {
+                    out.push((srv, true));
+                    continue;
                 }
             }
             match self.store.get(key) {
@@ -527,10 +568,12 @@ mod tests {
             outdoor: Arc::new(Outdoor::default()),
             live: None,
             origin: "https://127.0.0.1".into(),
+            tier: "local".into(),
             verbose: false,
             paired_keys: None,
             hold: Duration::from_secs(290),
             display_replay: Mutex::new(None),
+            paired_replay: Mutex::new(None),
         }
     }
 
@@ -558,6 +601,20 @@ mod tests {
         let (parts, body) = r.into_parts();
         let bytes = body.collect().await.unwrap().to_bytes();
         (parts.status, parts.headers, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn entry_keeps_the_devices_tier_and_uses_local_services() {
+        let mut c = cloud();
+        for tier in ["production", "local"] {
+            c.tier = tier.into();
+            let (_, _, body) = call(&c, "/entry", "").await;
+            let entry: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(entry["tier_name"], tier);
+            for service in ["czfe_url", "transport_url", "direct_transport_url"] {
+                assert_eq!(entry[service], "https://127.0.0.1/transport");
+            }
+        }
     }
 
     #[tokio::test]
@@ -737,6 +794,145 @@ mod tests {
         let value = &serde_json::from_str::<Value>(&body).unwrap()["objects"][0]["value"];
         assert_eq!(*value, json!(fields! {"temperature_scale" => "C", crate::nlclient::brightness::PERCENT => 85}));
         assert!(c.display_replay.lock().unwrap().is_none());
+    }
+
+    fn paired_cloud() -> Cloud {
+        let mut c = cloud();
+        c.paired_keys = Some(Default::default());
+        // Synthetic sensor IDs and a base64-encoded zero key; no device data is needed here.
+        for id in ["18B4300000000001", "18B4300000000002"] {
+            c.paired_keys.as_ref().unwrap().write().unwrap().insert(id.into(), "AAAAAAAAAAAAAAAAAAAAAA==".into());
+        }
+        *c.paired_replay.lock().unwrap() = Some("rcs_settings.S".into());
+        c.store.merge(
+            "rcs_settings.S",
+            &fields! {"associated_rcs_sensors" => ["kryptonite.18B4300000000001", "kryptonite.18B4300000000002"]},
+            1,
+            100,
+            false,
+        );
+        c
+    }
+
+    #[tokio::test]
+    async fn startup_replays_associations_acknowledged_by_a_partial_put() {
+        let c = paired_cloud();
+        let (_, _, body) = call(&c, "/transport/device/S", "").await;
+        let listed: Value = serde_json::from_str(&body).unwrap();
+        assert!(listed["objects"][0].get("value").is_none());
+        let (_, _, body) = call(
+            &c,
+            "/transport/v7/put",
+            &json!({"objects":[{
+                "object_key":"rcs_settings.S", "base_object_revision":0, "op":"MERGE",
+                "value":{
+                    "rcs_control_setting":"SCHEDULE", "active_rcs_sensors":[], "sensor_insights":{"insights":[]},
+                    "sensor_schedule":"---", "thermostat_alert":"OFF", "multiroom_active":false
+                }
+            }]})
+            .to_string(),
+        )
+        .await;
+        let ack: Value = serde_json::from_str(&body).unwrap();
+        assert!(ack["objects"][0].get("value").is_none());
+        let (_, _, body) = call(&c, "/transport/v7/subscribe", &ack.to_string()).await;
+        let replayed: Value = serde_json::from_str(&body).unwrap();
+        let object = &replayed["objects"][0];
+        assert_eq!(
+            object["value"]["associated_rcs_sensors"],
+            json!(["kryptonite.18B4300000000001", "kryptonite.18B4300000000002"])
+        );
+        assert_eq!(object["value"]["rcs_control_setting"], "SCHEDULE");
+        assert_eq!(object["value"]["active_rcs_sensors"], json!([]));
+        assert!(object["object_revision"].as_i64().unwrap() > ack["objects"][0]["object_revision"].as_i64().unwrap());
+        assert!(object["object_timestamp"].as_i64().unwrap() > ack["objects"][0]["object_timestamp"].as_i64().unwrap());
+        let mut synced = replayed;
+        synced["objects"][0].as_object_mut().unwrap().remove("value");
+        assert_eq!(call(&c, "/transport/v7/subscribe", &synced.to_string()).await.2, r#"{"objects":null}"#);
+        assert!(c.paired_replay.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn paired_replay_receives_newer_native_settings_before_restoring_associations() {
+        let c = Arc::new(paired_cloud());
+        let ts = now_ms() + 86_400_000;
+        let mut subscribe = json!({"objects":[{
+            "object_key":"rcs_settings.S", "object_revision":7, "object_timestamp":ts
+        }]});
+        let (_, _, body) = call(&c, "/transport/v7/subscribe", &subscribe.to_string()).await;
+        let request: Value = serde_json::from_str(&body).unwrap();
+        assert!(request["objects"][0].get("value").is_none());
+        assert!(c.paired_replay.lock().unwrap().is_some());
+        subscribe["objects"][0]["value"] = json!({
+            "associated_rcs_sensors":["kryptonite.external"],
+            "active_rcs_sensors":["kryptonite.external"],
+            "rcs_control_setting":"OVERRIDE", "multiroom_active":false,
+            "thermostat_alert":"OFF", "sensor_schedule":"native schedule"
+        });
+        let (mut updates, _subscription) = c.store.subscribe();
+        let watched = Arc::new(Mutex::new(Vec::new()));
+        let seen = watched.clone();
+        let cloud = Arc::downgrade(&c);
+        c.store.watch(move |o| {
+            assert!(cloud.upgrade().unwrap().display_replay.try_lock().is_ok());
+            seen.lock().unwrap().push((o.revision, o.timestamp, Value::Object(o.value.clone())));
+        });
+        let (_, _, body) = call(&c, "/transport/v7/subscribe", &subscribe.to_string()).await;
+        let replayed: Value = serde_json::from_str(&body).unwrap();
+        let object = &replayed["objects"][0];
+        let mut expected = subscribe["objects"][0]["value"].clone();
+        expected["associated_rcs_sensors"] =
+            json!(["kryptonite.external", "kryptonite.18B4300000000001", "kryptonite.18B4300000000002"]);
+        assert_eq!(object["value"], expected);
+        assert_eq!(object["object_revision"], 8);
+        assert_eq!(object["object_timestamp"], ts + 1);
+        let update = updates.try_recv().unwrap();
+        assert_eq!(update.len(), 1);
+        assert_eq!((update[0].revision, update[0].timestamp), (8, ts + 1));
+        assert_eq!(Value::Object(update[0].value.clone()), expected);
+        assert!(updates.try_recv().is_err());
+        // Value watchers see the accepted native copy, then exactly one
+        // repair with its final version, never an intermediate timestamp.
+        assert_eq!(
+            *watched.lock().unwrap(),
+            vec![(7, ts, subscribe["objects"][0]["value"].clone()), (8, ts + 1, expected)]
+        );
+        assert!(c.paired_replay.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn paired_replay_ignores_another_thermostat() {
+        let c = paired_cloud();
+        c.store.merge("rcs_settings.OTHER", &fields! {"rcs_control_setting" => "OFF"}, 4, 200, true);
+        let (_, _, body) = call(
+            &c,
+            "/transport/v7/subscribe",
+            r#"{"objects":[{"object_key":"rcs_settings.OTHER","object_revision":4,"object_timestamp":200}]}"#,
+        )
+        .await;
+        assert_eq!(body, r#"{"objects":null}"#);
+        assert_eq!(c.store.get("rcs_settings.OTHER").unwrap().value, fields! {"rcs_control_setting" => "OFF"});
+        assert!(c.paired_replay.lock().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn paired_replay_leaves_devices_without_enabled_pairings_unchanged() {
+        for paired_keys in [None, Some(Default::default())] {
+            let mut c = cloud();
+            c.paired_keys = paired_keys;
+            *c.paired_replay.lock().unwrap() = Some("rcs_settings.S".into());
+            let fields = fields! {"rcs_control_setting" => "OFF"};
+            c.store.merge("rcs_settings.S", &fields, 4, 200, true);
+            let (_, _, body) = call(
+                &c,
+                "/transport/v7/subscribe",
+                r#"{"objects":[{"object_key":"rcs_settings.S","object_revision":4,"object_timestamp":200}]}"#,
+            )
+            .await;
+            assert_eq!(body, r#"{"objects":null}"#);
+            let object = c.store.get("rcs_settings.S").unwrap();
+            assert_eq!((object.revision, object.timestamp, object.value), (4, 200, fields));
+        }
     }
 
     #[tokio::test]
